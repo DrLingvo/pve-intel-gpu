@@ -3,6 +3,12 @@
 This contract coordinates `realpc-clean-build` and `pve-intel-gpu` when both
 projects manage the same VM.
 
+## Scope: Intel only
+
+pve-intel-gpu manages Intel IGD (`00:02.0`) exclusively. On a non-Intel iGPU
+(e.g. AMD) it makes no host or VM changes and exits with a clear message;
+non-Intel GPUs are out of scope for this contract.
+
 ## Locking
 
 Every modifying operation takes the shared exclusive lock
@@ -36,6 +42,22 @@ realpc does not change those vGPU-owned entries. When a main-section
 `hostpciN` entry contains host `00:02.0`, realpc leaves `vga` unchanged;
 full IGD passthrough requires `vga: none`. Ordinary realpc VMs use a
 non-VMware VGA adapter by default.
+
+## GPU mode exclusivity (host device 00:02.0)
+
+pve-intel-gpu drives host IGD `00:02.0` in exactly one mode at a time:
+
+- **mediated** (`--mode vgpu`): `i915` keeps `00:02.0`; guests receive mdev
+  (GVT-g `i915-GVTg_V5_*`) or SR-IOV VF children.
+- **passthrough** (`--mode passthrough`): `00:02.0` is bound to `vfio-pci`
+  and assigned whole to one VM; requires `vga: none` (realpc leaves `vga`
+  unchanged, per Arguments above).
+
+The two are mutually exclusive — the parent cannot be held by `i915` for mdev
+and by `vfio-pci` for passthrough at the same time. Switching modes is an
+explicit transition that tears down the previous mode (removes its
+`hostpciN`/fragment and restores host binding) before establishing the new
+one; there is no state in which both are active for the same device.
 
 ## Kernel module (kvm.ko) and GVT-g coexistence
 
