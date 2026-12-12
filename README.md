@@ -18,7 +18,7 @@
 
 ```bash
 curl -fsSLO https://github.com/DrLingvo/pve-intel-gpu/releases/latest/download/install.sh
-bash install.sh --yes          # или --release v0.3.0
+bash install.sh --yes          # или --release v0.3.1
 pve-intel-gpu --mode status
 ```
 

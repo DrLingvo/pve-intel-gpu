@@ -18,7 +18,8 @@ configurations; `configvm` is a separate explicit operation.
 ## Arguments
 
 Fragments live in `/etc/pve-host-tools/args.d/<vmid>/NN-<tool>.args`.
-`pve-intel-gpu` uses `50-pve-intel-gpu.args`.
+`pve-intel-gpu` uses `50-pve-intel-gpu.args`. realpc may add `60-ast-vga.args`
+(the bounded ast-vga display device, written by `configvm --ast-vga`).
 
 realpc rebuilds its main `args:` value and then appends every fragment in
 filename order. A fragment contains one line of QEMU arguments. Repeated
@@ -35,6 +36,30 @@ realpc does not change those vGPU-owned entries. When a main-section
 `hostpciN` entry contains host `00:02.0`, realpc leaves `vga` unchanged;
 full IGD passthrough requires `vga: none`. Ordinary realpc VMs use a
 non-VMware VGA adapter by default.
+
+## Kernel module (kvm.ko) and GVT-g coexistence
+
+realpc owns the host `kvm.ko` on disk
+(`/lib/modules/<rel>/kernel/arch/x86/kvm/kvm.ko`): strong mode installs the
+patched module there, keeps a `.realpc-orig` backup, and updates the initramfs.
+pve-intel-gpu owns GVT-g (`kvmgt`), which depends on and pins `kvm`.
+
+Because only one `kvm.ko` file exists on disk, the two coexist by load order,
+not by code: at boot the patched `kvm.ko` loads first and `kvmgt` loads on top
+of it (it does not care whether `kvm` is patched). A **live** swap
+(`rmmod kvm`) is impossible while `kvmgt` (or any non-`kvm_intel`/`kvm_amd`
+module) holds `kvm`.
+
+Therefore strong mode detects holders of `kvm` via `/sys/module/kvm/holders`:
+
+- no extra holder -> live swap (immediate activation);
+- an extra holder present (e.g. `kvmgt`) -> **staged install**: write the module
+  to disk + initramfs, no live unload, no rollback, and require a host reboot to
+  activate. `install-kvm.sh` returns exit code 10 in this case.
+
+Hosts that need GVT-g keep `kvmgt` loaded; the patched module activates on the
+next reboot. Only if GVT-g is retired should `kvmgt` be blacklisted, which
+re-enables live swaps.
 
 ## State and rollback
 

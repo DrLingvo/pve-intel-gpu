@@ -21,7 +21,7 @@
 
 set -Eeuo pipefail
 
-VERSION="0.3.0"
+VERSION="0.3.1"
 SCRIPT_NAME="$(basename "$0")"
 # resolve the symlink installed by install.sh (/usr/local/sbin/pve-intel-gpu)
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
