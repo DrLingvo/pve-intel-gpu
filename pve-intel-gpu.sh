@@ -21,7 +21,7 @@
 
 set -Eeuo pipefail
 
-VERSION="0.3.2"
+VERSION="0.3.3"
 SCRIPT_NAME="$(basename "$0")"
 # resolve the symlink installed by install.sh (/usr/local/sbin/pve-intel-gpu)
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
@@ -42,6 +42,7 @@ VF_UNIT="$ROOT/etc/systemd/system/$VF_UNIT_NAME"
 REALPC_DIR="${REALPC_DIR:-/root/realpc}"
 REALPC_STATE="$ROOT$REALPC_DIR/.realpc-state"
 IGPU_BDF="${IGPU_BDF:-0000:00:02.0}"
+HOSTBRIDGE_BDF="${HOSTBRIDGE_BDF:-0000:00:00.0}"
 # ROM catalog shipped with the tool in bios/ (PIG_ROMS_DIR overrides it for tests)
 ROMS_DIR="${PIG_ROMS_DIR:-$SCRIPT_DIR/bios}"
 ROM_CATALOG="$ROMS_DIR/catalog.tsv"
@@ -53,7 +54,7 @@ ARGS_FRAGMENT_NAME="50-pve-intel-gpu.args"
 AUDIO_BDF="0000:00:1f.3"
 
 # ---------------------------------------------------------------- options
-MODE="check"; VMID=""; VF=""; NUMVFS=""; ROM=""; GMS="0x2"; AUDIO=0
+MODE="check"; VMID=""; VF=""; NUMVFS=""; ROM=""; GMS=""; AUDIO=0
 ROM_IDS=""; ROM_QEMU="10"; ROM_SOURCE=""
 GUEST=""; DISPLAY_MODE=""; GVT_TYPE=""
 DKMS_DEB=""; YES=0; DRY_RUN=0; FORCE=0
@@ -92,7 +93,7 @@ Options:
   --vfs N          Number of VFs to create (default: 7, capped by sriov_totalvfs)
   --rom FILE|NAME  ROM file (unverified, your choice) or a catalog/kvm name;
                    default: bios/catalog.tsv by PCI ID, checked against bios/SHA256SUMS
-  --gms HEX        x-igd-gms value (default 0x2 = 64 MiB)
+  --gms HEX        x-igd-gms value (default: host GGC GMS; 0x2 if unreadable)
   --audio          Also pass the onboard audio $AUDIO_BDF (passthrough)
   --dkms-deb FILE  Install this i915-sriov-dkms .deb if SR-IOV is not available
   --yes            Do not ask for confirmation
@@ -147,7 +148,7 @@ parse_args() {
     [[ -z "$VMID" || "$VMID" =~ ^[1-9][0-9]*$ ]] || { echo "--vmid must be a number" >&2; exit 2; }
     [[ -z "$VF" || "$VF" =~ ^[1-9][0-9]*$ ]] || { echo "--vf must be a positive number" >&2; exit 2; }
     [[ -z "$NUMVFS" || "$NUMVFS" =~ ^[1-9][0-9]*$ ]] || { echo "--vfs must be a positive number" >&2; exit 2; }
-    [[ "$GMS" =~ ^0x[0-9a-fA-F]+$ ]] || { echo "--gms must be hex, e.g. 0x2" >&2; exit 2; }
+    [[ -z "$GMS" || "$GMS" =~ ^0x[0-9a-fA-F]+$ ]] || { echo "--gms must be hex, e.g. 0x2" >&2; exit 2; }
     case "$GUEST" in ""|android|linux|windows) ;; *) echo "--guest must be android, linux or windows" >&2; exit 2 ;; esac
     case "$DISPLAY_MODE" in ""|vgpu|console) ;; *) echo "--display must be vgpu or console" >&2; exit 2 ;; esac
     [[ -z "$GVT_TYPE" || "$GVT_TYPE" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "--gvt-type: e.g. i915-GVTg_V5_4" >&2; exit 2; }
@@ -610,6 +611,16 @@ igd_tokens() {
     printf '%s' "$t -set device.hostpci$n.x-igd-gms=$GMS -set device.hostpci$n.x-igd-opregion=on -set device.hostpci$n.x-igd-legacy-mode=$legacy"
 }
 
+# host GGC (host bridge, offset 0x50): high byte (0x51) = GMS = stolen memory size.
+# x-igd-gms must match it, otherwise the guest Intel driver faults (Code 43).
+detect_gms() {
+    local cfg="$SYS_PCI/$HOSTBRIDGE_BDF/config" b
+    [[ -r "$cfg" ]] || return 1
+    b="$(dd if="$cfg" bs=1 skip=81 count=1 2>/dev/null | od -An -tu1 | tr -d ' ')"
+    [[ "$b" =~ ^[0-9]+$ ]] || return 1
+    printf '0x%x' "$b"
+}
+
 # remove our tokens for index N from an args string, keep everything else as is
 strip_igd_tokens() {
     local args=$1 n=$2
@@ -967,6 +978,11 @@ vm_passthrough() {
         log_warn "realpc is installed and its configvm forces q35; keep the VM on q35"
     fi
     [[ "$q35" == 1 ]] && log_warn "q35: IGD uses UPT mode (x-igd-legacy-mode=off), placed on pcie.0 at 00:02.0; legacy mode is i440fx-only."
+    if [[ -z "$GMS" ]]; then
+        GMS="$(detect_gms || true)"
+        if [[ -n "$GMS" ]]; then log_info "x-igd-gms from host GGC: $GMS"
+        else GMS="0x2"; log_warn "cannot read host GGC ($HOSTBRIDGE_BDF); using x-igd-gms=$GMS (override with --gms)"; fi
+    fi
     ensure_rom; rom="$ROM_NAME"
 
     idx="$(vm_hostpci_for "$vmid" "$IGPU_BDF")"
@@ -999,6 +1015,7 @@ vm_passthrough() {
     vm_set "$vmid" args "$new"
     vm_running "$vmid" && log_warn "VM $vmid is running: the changes apply after a full stop/start"
     log_ok "VM $vmid: iGPU passthrough configured (hostpci$idx, ROM $rom)"
+    log_warn "guest: the iGPU may show as 'Microsoft Basic Display Adapter' (Code 43) until the official Intel graphics driver is installed in the VM; install it and it becomes the real adapter"
 }
 
 vm_reapply() {

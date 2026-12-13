@@ -161,6 +161,24 @@ assert_not "$(cat "$W/calls")" "qm set"
 assert_eq "$(grep -o 'x-igd-gms' <<<"$(key 100 args)" | wc -l | tr -d ' ')" 1 "tokens not duplicated"
 teardown
 
+T="passthrough-auto-gms-from-ggc"; setup
+d0="$R/sys/bus/pci/devices/0000:00:00.0"; mkdir -p "$d0"
+head -c 82 /dev/zero >"$d0/config"
+printf '\x01' | dd of="$d0/config" bs=1 seek=81 count=1 conv=notrunc 2>/dev/null
+mkvm 100 ovmf q35 vmware; mkrom r.rom
+tool --mode passthrough --vmid 100 --rom "$W/r.rom" --yes
+assert_contains "$(key 100 args)" "x-igd-gms=0x1" "GMS auto-read from host GGC"
+teardown
+
+T="passthrough-gms-override"; setup
+d0="$R/sys/bus/pci/devices/0000:00:00.0"; mkdir -p "$d0"
+head -c 82 /dev/zero >"$d0/config"
+printf '\x01' | dd of="$d0/config" bs=1 seek=81 count=1 conv=notrunc 2>/dev/null
+mkvm 100 ovmf q35 vmware; mkrom r.rom
+tool --mode passthrough --vmid 100 --rom "$W/r.rom" --gms 0x4 --yes
+assert_contains "$(key 100 args)" "x-igd-gms=0x4" "--gms overrides GGC auto-detect"
+teardown
+
 T="reapply-after-configvm"; setup
 mkvm 100 ovmf q35 vmware "$REALPC_ARGS"; mkrom r.rom
 tool --mode passthrough --vmid 100 --rom "$W/r.rom" --yes
