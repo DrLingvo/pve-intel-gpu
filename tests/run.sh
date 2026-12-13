@@ -179,6 +179,12 @@ tool --mode passthrough --vmid 100 --rom "$W/r.rom" --gms 0x4 --yes
 assert_contains "$(key 100 args)" "x-igd-gms=0x4" "--gms overrides GGC auto-detect"
 teardown
 
+T="auto-alias-suppresses-confirm"; setup
+mkvm 100 ovmf q35 vmware; mkrom r.rom
+tool --mode passthrough --vmid 100 --rom "$W/r.rom" --auto
+assert_contains "$(key 100 args)" "x-igd-opregion=on" "--auto ran passthrough non-interactively"
+teardown
+
 T="reapply-after-configvm"; setup
 mkvm 100 ovmf q35 vmware "$REALPC_ARGS"; mkrom r.rom
 tool --mode passthrough --vmid 100 --rom "$W/r.rom" --yes

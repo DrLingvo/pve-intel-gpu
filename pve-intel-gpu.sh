@@ -21,7 +21,7 @@
 
 set -Eeuo pipefail
 
-VERSION="0.3.3"
+VERSION="0.3.4"
 SCRIPT_NAME="$(basename "$0")"
 # resolve the symlink installed by install.sh (/usr/local/sbin/pve-intel-gpu)
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
@@ -97,6 +97,7 @@ Options:
   --audio          Also pass the onboard audio $AUDIO_BDF (passthrough)
   --dkms-deb FILE  Install this i915-sriov-dkms .deb if SR-IOV is not available
   --yes            Do not ask for confirmation
+  --auto           Alias of --yes: non-interactive, for CI/CD
   --dry-run        Show what would change, change nothing
   --force          Skip the minimum QEMU check and the ROM checksum check
   --log LEVEL      none | normal | debug (also LOG_LEVEL=...)
@@ -130,7 +131,7 @@ parse_args() {
             --gvt-type) GVT_TYPE="$(val --gvt-type "${2-}")"; shift 2 ;;
             --qemu)     ROM_QEMU="$(val --qemu "${2-}")"; shift 2 ;;
             --source)   ROM_SOURCE="$(val --source "${2-}")"; shift 2 ;;
-            --yes|-y)   YES=1; shift ;;
+            --yes|-y|--auto)   YES=1; shift ;;
             --dry-run)  DRY_RUN=1; shift ;;
             --force)    FORCE=1; shift ;;
             --log)      LOG_LEVEL="$(val --log "${2-}")"; shift 2 ;;
@@ -1317,7 +1318,7 @@ main() {
         prepare)     confirm "Enable IOMMU and vfio modules on this host?" || exit 0 ;;
         vgpu)        confirm "Configure vGPU ($IGPU_TECH) for $IGPU_NAME${VMID:+ and give VM $VMID a vGPU}?" || exit 0 ;;
         passthrough) confirm "Bind the iGPU to vfio-pci (host loses iGPU output)${VMID:+ and pass it to VM $VMID}?" || exit 0 ;;
-        revert)      confirm "Remove pve-intel-gpu changes${VMID:+ from VM $VMID}${VMID:- from the host}?" || exit 0 ;;
+        revert)      if [[ -n "$VMID" ]]; then confirm "Remove pve-intel-gpu changes from VM $VMID?" || exit 0; else confirm "Remove pve-intel-gpu changes from the host?" || exit 0; fi ;;
         reapply)     : ;;
     esac
 
