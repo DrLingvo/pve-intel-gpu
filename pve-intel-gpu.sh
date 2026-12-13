@@ -21,7 +21,7 @@
 
 set -Eeuo pipefail
 
-VERSION="0.3.1"
+VERSION="0.3.2"
 SCRIPT_NAME="$(basename "$0")"
 # resolve the symlink installed by install.sh (/usr/local/sbin/pve-intel-gpu)
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
@@ -603,10 +603,11 @@ is_q35() { [[ "$(vm_get "$1" machine)" == *q35* ]]; }
 
 # our IGD tokens for hostpci index N
 igd_tokens() {
-    local n=$1 q35=$2 t
+    local n=$1 q35=$2 t legacy=on
     t="-set device.hostpci$n.addr=02.0"
-    [[ "$q35" == 1 ]] && t="-set device.hostpci$n.bus=pcie.0 $t"
-    printf '%s' "$t -set device.hostpci$n.x-igd-gms=$GMS -set device.hostpci$n.x-igd-opregion=on -set device.hostpci$n.x-igd-legacy-mode=on"
+    # q35 requires UPT (legacy mode is i440fx-only); i440fx uses legacy mode
+    [[ "$q35" == 1 ]] && { t="-set device.hostpci$n.bus=pcie.0 $t"; legacy=off; }
+    printf '%s' "$t -set device.hostpci$n.x-igd-gms=$GMS -set device.hostpci$n.x-igd-opregion=on -set device.hostpci$n.x-igd-legacy-mode=$legacy"
 }
 
 # remove our tokens for index N from an args string, keep everything else as is
@@ -965,7 +966,7 @@ vm_passthrough() {
     if [[ "$REALPC" == 1 && "$q35" != 1 ]]; then
         log_warn "realpc is installed and its configvm forces q35; keep the VM on q35"
     fi
-    [[ "$q35" == 1 ]] && log_warn "q35: the iGPU is placed on pcie.0 at 00:02.0 (bus=pcie.0). AICodo recommends i440fx; q35 works with QEMU >= 10 but verify."
+    [[ "$q35" == 1 ]] && log_warn "q35: IGD uses UPT mode (x-igd-legacy-mode=off), placed on pcie.0 at 00:02.0; legacy mode is i440fx-only."
     ensure_rom; rom="$ROM_NAME"
 
     idx="$(vm_hostpci_for "$vmid" "$IGPU_BDF")"
