@@ -1,13 +1,29 @@
-# Proxmox host-tools configuration contract v1
+# Proxmox host-tools configuration contract v2
 
-This contract coordinates `realpc-clean-build` and `pve-intel-gpu` when both
-projects manage the same VM.
+This contract coordinates the independent Proxmox addons that may manage the
+same host and the same VMs: `realpc-clean-build`, `pve-intel-gpu`,
+`viogpu-custom`, and `osx-proxmox-addon` (wrapping upstream osx-proxmox-next).
 
-## Scope: Intel only
+Each addon is independently installable and removable and must not require any
+other addon to be present. Coordination happens only through the shared
+primitives below.
 
-pve-intel-gpu manages Intel IGD (`00:02.0`) exclusively. On a non-Intel iGPU
-(e.g. AMD) it makes no host or VM changes and exits with a clear message;
-non-Intel GPUs are out of scope for this contract.
+## Ownership marker (VM tags)  — new in v2
+
+Addon ownership of a VM is recorded as a Proxmox tag in the `ht-` namespace,
+written only to the main section (before the first `[snapshot]`).
+
+- **Identity tags are mutually exclusive:** `ht-realpc` XOR `ht-osx`. A VM has
+  at most one identity owner; an addon refuses to claim a VM that already
+  carries the other identity tag.
+- **Modifier tags stack:** `ht-vgpu` (pve-intel-gpu), `ht-viogpu`
+  (viogpu-custom) may be present alongside an identity tag.
+- **Unclaimed = untouched:** a VM with no `ht-*` tag is an ordinary VM; no addon
+  reads or writes its configuration. Bringing a VM under an addon is an explicit
+  claim.
+- **Discovery** is by tag scan (`qm` / config), not by VMID ranges.
+
+Tag writes preserve all existing tags (ht-* and foreign) and run under the lock.
 
 ## Locking
 
@@ -26,6 +42,8 @@ configurations; `configvm` is a separate explicit operation.
 Fragments live in `/etc/pve-host-tools/args.d/<vmid>/NN-<tool>.args`.
 `pve-intel-gpu` uses `50-pve-intel-gpu.args`. realpc may add `60-ast-vga.args`
 (the bounded ast-vga display device, written by `configvm --ast-vga`).
+`osx-proxmox-addon` may add `70-osx.args` (e.g. verbose-boot `-v`) on its own
+`ht-osx` VMs.
 
 realpc rebuilds its main `args:` value and then appends every fragment in
 filename order. A fragment contains one line of QEMU arguments. Repeated
@@ -36,12 +54,18 @@ Ownership is limited to the following settings:
 - realpc: `machine`, `bios`, `localtime`, `tablet`, its base `args:` value,
   and normally `vga`;
 - pve-intel-gpu: its `hostpciN` entries and corresponding
-  `-set device.hostpciN.*` arguments for host devices `00:02.x` and `00:1f.3`.
+  `-set device.hostpciN.*` arguments for host devices `00:02.x` and `00:1f.3`;
+- osx-proxmox-addon: `smbios1` (Apple identity), `vmgenid`, the NIC MAC and
+  model, the OpenCore disks (`ide0`/`ide2`), boot order, and `70-osx.args`
+  — only on VMs it owns (`ht-osx`).
 
 realpc does not change those vGPU-owned entries. When a main-section
 `hostpciN` entry contains host `00:02.0`, realpc leaves `vga` unchanged;
 full IGD passthrough requires `vga: none`. Ordinary realpc VMs use a
 non-VMware VGA adapter by default.
+
+Because `ht-realpc` and `ht-osx` are mutually exclusive, realpc and
+osx-proxmox-addon never both write identity (`smbios1`) to the same VM.
 
 ## GPU mode exclusivity (host device 00:02.0)
 
@@ -50,45 +74,40 @@ pve-intel-gpu drives host IGD `00:02.0` in exactly one mode at a time:
 - **mediated** (`--mode vgpu`): `i915` keeps `00:02.0`; guests receive mdev
   (GVT-g `i915-GVTg_V5_*`) or SR-IOV VF children.
 - **passthrough** (`--mode passthrough`): `00:02.0` is bound to `vfio-pci`
-  and assigned whole to one VM; requires `vga: none` (realpc leaves `vga`
-  unchanged, per Arguments above).
+  and assigned whole to one VM; requires `vga: none`.
 
-The two are mutually exclusive — the parent cannot be held by `i915` for mdev
-and by `vfio-pci` for passthrough at the same time. Switching modes is an
-explicit transition that tears down the previous mode (removes its
-`hostpciN`/fragment and restores host binding) before establishing the new
-one; there is no state in which both are active for the same device.
+The two are mutually exclusive. `osx-proxmox-addon` never touches `00:02.0`:
+macOS VMs run headless (noVNC, software framebuffer), and upstream's host-GPU
+operations (`gpu-setup`, `igpu-install`) are disabled on hosts running this
+contract. Upstream's Intel iGPU path supports only Tiger Lake and
+Alder/Raptor Lake, so UHD 630 / Comet Lake is out of scope regardless.
 
-## Kernel module (kvm.ko) and GVT-g coexistence
+## Host kernel, cmdline and KVM module
 
-realpc owns the host `kvm.ko` on disk
-(`/lib/modules/<rel>/kernel/arch/x86/kvm/kvm.ko`): strong mode installs the
-patched module there, keeps a `.realpc-orig` backup, and updates the initramfs.
-pve-intel-gpu owns GVT-g (`kvmgt`), which depends on and pins `kvm`.
+- realpc owns the host `kvm.ko` on disk
+  (`/lib/modules/<rel>/kernel/arch/x86/kvm/kvm.ko`): strong mode installs the
+  patched module there, keeps a `.realpc-orig` backup, and updates the initramfs.
+- pve-intel-gpu owns GVT-g (`kvmgt`), which depends on and pins `kvm`.
+- `osx-proxmox-addon` makes **zero** host kernel-cmdline, KVM-module-parameter
+  (e.g. `ignore_msrs`) or vfio changes. Upstream host-check auto-fixes are not
+  applied.
 
-Because only one `kvm.ko` file exists on disk, the two coexist by load order,
-not by code: at boot the patched `kvm.ko` loads first and `kvmgt` loads on top
-of it (it does not care whether `kvm` is patched). A **live** swap
-(`rmmod kvm`) is impossible while `kvmgt` (or any non-`kvm_intel`/`kvm_amd`
-module) holds `kvm`.
-
-Therefore strong mode detects holders of `kvm` via `/sys/module/kvm/holders`:
-
-- no extra holder -> live swap (immediate activation);
-- an extra holder present (e.g. `kvmgt`) -> **staged install**: write the module
-  to disk + initramfs, no live unload, no rollback, and require a host reboot to
-  activate. `install-kvm.sh` returns exit code 10 in this case.
-
-Hosts that need GVT-g keep `kvmgt` loaded; the patched module activates on the
-next reboot. Only if GVT-g is retired should `kvmgt` be blacklisted, which
-re-enables live swaps.
+Because only one `kvm.ko` file exists on disk, realpc and GVT-g coexist by load
+order: at boot the patched `kvm.ko` loads first and `kvmgt` loads on top of it.
+A live swap (`rmmod kvm`) is impossible while `kvmgt` (or any
+non-`kvm_intel`/`kvm_amd` module) holds `kvm`. Strong mode detects holders via
+`/sys/module/kvm/holders`: no extra holder -> live swap; an extra holder present
+-> staged install (write module + initramfs, require reboot; `install-kvm.sh`
+returns exit code 10).
 
 ## State and rollback
 
-Each tool writes `CONTRACT_VERSION=1` in its own state. realpc state is
-`/root/realpc/.realpc-state`; vGPU state is `/var/lib/pve-intel-gpu/state`.
+Each tool writes `CONTRACT_VERSION=2` in its own state. realpc state is
+`/root/realpc/.realpc-state`; vGPU state is `/var/lib/pve-intel-gpu/state`;
+osx-addon state is `/var/lib/osx-addon/state`.
 
 A full VM-config rollback is allowed only while the configuration hash still
 matches the hash recorded after that tool's own write. If another tool has
-changed the file, rollback restores only realpc-owned keys and preserves the
-current fragments, vGPU `hostpciN` entries, and snapshot sections.
+changed the file, rollback restores only the rolling-back tool's own keys and
+preserves the current fragments, other tools' `hostpciN`/identity entries, tags,
+and snapshot sections.

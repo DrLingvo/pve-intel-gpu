@@ -425,18 +425,20 @@ frag="$R/etc/pve-host-tools/args.d/100/50-pve-intel-gpu.args"
 assert_file "$frag"
 assert_contains "$(key 100 args)" "$(cat "$frag")" "fragment equals what is in args"
 assert_not "$(cat "$frag")" "acpitable" "fragment holds only our tokens"
+assert_contains "$(key 100 tags)" "ht-vgpu" "CONTRACT v2: modifier tag claimed"
 tool --mode revert --vmid 100 --yes
 assert_nofile "$frag"
-assert_eq "$(grep -c CONTRACT_VERSION=1 "$R/var/lib/pve-intel-gpu/state")" 1
+assert_not "$(key 100 tags)" "ht-vgpu" "CONTRACT v2: modifier tag removed on revert"
+assert_eq "$(grep -c CONTRACT_VERSION=2 "$R/var/lib/pve-intel-gpu/state")" 1
 teardown
 
 T="realpc-contract-report"; setup
 echo "INSTALL_MODE=strong" >"$R/root/realpc/.realpc-state"
 assert_contains "$(tool --mode check)" "without the host-tools contract"
 echo "CONTRACT_VERSION=1" >>"$R/root/realpc/.realpc-state"
-assert_contains "$(tool --mode check)" "contract v1: configvm keeps"
-echo "CONTRACT_VERSION=2" >>"$R/root/realpc/.realpc-state"
 assert_contains "$(tool --mode check)" "update the older tool"
+echo "CONTRACT_VERSION=2" >>"$R/root/realpc/.realpc-state"
+assert_contains "$(tool --mode check)" "configvm keeps"
 teardown
 
 T="lock-contention"; setup
@@ -686,10 +688,10 @@ teardown
 
 T="install-from-release-files"; setup
 rel="$W/rel"; bash "$HERE/../tools/stage-release.sh" "$rel"
-echo "CONTRACT_VERSION=1" >"$R/root/realpc/.realpc-state"
+echo "CONTRACT_VERSION=2" >"$R/root/realpc/.realpc-state"
 inst --from "$rel" --yes; assert_eq "$?" 0 "$(cat "$W/err")"
 assert_contains "$(cat "$R/opt/pve-intel-gpu/SOURCE")" "files in"
-assert_contains "$(cat "$W/err")" "contract v1 matches"
+assert_contains "$(cat "$W/err")" "contract v2 matches"
 assert_eq "$(cd "$R/opt/pve-intel-gpu/bios" && sha256sum -c --quiet SHA256SUMS >/dev/null 2>&1; echo $?)" 0
 teardown
 
@@ -715,7 +717,7 @@ T="install-contract-warnings"; setup
 echo "INSTALL_MODE=strong" >"$R/root/realpc/.realpc-state"
 inst --from "$HERE/.." --yes
 assert_contains "$(cat "$W/err")" "without the host-tools contract"
-echo "CONTRACT_VERSION=2" >>"$R/root/realpc/.realpc-state"
+echo "CONTRACT_VERSION=1" >>"$R/root/realpc/.realpc-state"
 inst --mode update --from "$HERE/.." --yes
 assert_contains "$(cat "$W/err")" "Contract mismatch"
 teardown

@@ -21,7 +21,7 @@
 
 set -Eeuo pipefail
 
-VERSION="0.3.4"
+VERSION="0.4.0"
 SCRIPT_NAME="$(basename "$0")"
 # resolve the symlink installed by install.sh (/usr/local/sbin/pve-intel-gpu)
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
@@ -48,7 +48,7 @@ ROMS_DIR="${PIG_ROMS_DIR:-$SCRIPT_DIR/bios}"
 ROM_CATALOG="$ROMS_DIR/catalog.tsv"
 ROM_SUMS="$ROMS_DIR/SHA256SUMS"
 # Shared host-tools contract (see CONTRACT.md): lock + args.d fragments
-CONTRACT_VERSION=1
+CONTRACT_VERSION=2
 ARGS_D="$ROOT/etc/pve-host-tools/args.d"
 ARGS_FRAGMENT_NAME="50-pve-intel-gpu.args"
 AUDIO_BDF="0000:00:1f.3"
@@ -216,6 +216,29 @@ take_lock() {
         flock -w "${PIG_LOCK_TIMEOUT:-60}" "$LOCK_FD" || die "Another host tool holds $LOCK_FILE (realpc-setup? another run?)"
     fi
     log_debug "Lock taken: $LOCK_FILE"
+}
+
+# ---- host-tools ownership tags (CONTRACT v2) --------------------------------
+# ht-vgpu is a MODIFIER tag: it marks a VM whose GPU pve-intel-gpu manages and
+# stacks on top of any identity tag (ht-realpc / ht-osx). All writes preserve
+# every existing tag (ht-* and foreign) and run under the host-tools lock the
+# calling mode already holds.
+ht_tags() { qm config "$1" 2>/dev/null | awk -F': ' '/^tags:/{print $2; exit}' | tr ';,' '\n' | sed '/^$/d'; }
+ht_add_tag() {   # VMID TAG : add preserving others, idempotent
+    local vmid="$1" tag="$2" t; local -a tags=()
+    while IFS= read -r t; do [[ -n "$t" ]] && tags+=("$t"); done < <(ht_tags "$vmid")
+    for t in "${tags[@]:-}"; do [[ "$t" == "$tag" ]] && return 0; done
+    tags+=("$tag")
+    local joined; joined="$(printf '%s;' "${tags[@]}" | sed 's/;$//')"
+    run qm set "$vmid" --tags "$joined" >/dev/null || die "Cannot write tag $tag on VM $vmid"
+    log_info "VM $vmid tagged $tag"
+}
+ht_remove_tag() {   # VMID TAG : remove preserving others, idempotent
+    local vmid="$1" tag="$2" t; local -a keep=()
+    while IFS= read -r t; do [[ -n "$t" && "$t" != "$tag" ]] && keep+=("$t"); done < <(ht_tags "$vmid")
+    local joined; joined="$(printf '%s;' "${keep[@]:-}" | sed 's/;$//')"
+    if [[ -z "$joined" ]]; then run qm set "$vmid" --delete tags >/dev/null 2>&1 || true
+    else run qm set "$vmid" --tags "$joined" >/dev/null; fi
 }
 
 # ---------------------------------------------------------------- state
@@ -1015,6 +1038,7 @@ vm_passthrough() {
     new="${args:+$args }$frag"
     vm_set "$vmid" args "$new"
     vm_running "$vmid" && log_warn "VM $vmid is running: the changes apply after a full stop/start"
+    ht_add_tag "$vmid" ht-vgpu   # CONTRACT v2: claim on success (modifier, stacks on identity)
     log_ok "VM $vmid: iGPU passthrough configured (hostpci$idx, ROM $rom)"
     log_warn "guest: the iGPU may show as 'Microsoft Basic Display Adapter' (Code 43) until the official Intel graphics driver is installed in the VM; install it and it becomes the real adapter"
 }
@@ -1086,6 +1110,7 @@ vm_gvt() {
     args="$(strip_igd_tokens "$(vm_get "$vmid" args)" "$idx")"
     vm_set "$vmid" args "${args:+$args }$frag"
     vm_running "$vmid" && log_warn "VM $vmid is running: the vGPU appears after a full stop/start"
+    ht_add_tag "$vmid" ht-vgpu   # CONTRACT v2: claim on success (modifier, stacks on identity)
     log_ok "VM $vmid: GVT-g $GVT_PICKED (hostpci$idx), display: $disp"
 }
 
@@ -1130,6 +1155,7 @@ vm_sriov() {
     idx="$(vm_free_hostpci "$vmid")"
     vm_set "$vmid" "hostpci$idx" "$free$( [[ "$q35" == 1 ]] && echo ",pcie=1" )"
     vm_st_put "$vmid" hostpci "$idx"
+    ht_add_tag "$vmid" ht-vgpu   # CONTRACT v2: modifier tag (stacks on identity)
     vm_running "$vmid" && log_warn "VM $vmid is running: the VF appears after a full stop/start"
     log_ok "VM $vmid: vGPU VF $free (hostpci$idx). Guest needs the Intel graphics driver."
 }
@@ -1152,6 +1178,7 @@ vm_revert() {
     local d; d="$(vm_state_dir "$vmid")"
     local f; for f in hostpci hostpci_audio vga args tech guest; do file_del "$d/$f"; done
     file_del "$ARGS_D/$vmid/$ARGS_FRAGMENT_NAME"
+    ht_remove_tag "$vmid" ht-vgpu   # CONTRACT v2: drop our modifier tag
     log_ok "VM $vmid: our changes removed"
 }
 
